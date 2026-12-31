@@ -615,7 +615,47 @@ static InputFormat get_input_format(wf_buffer& buffer)
     }
 }
 
-static void write_loop(FrameWriterParams params)
+/* Create the global frame writer. Buffer attributes must already be known. */
+static void create_frame_writer(FrameWriterParams& params, wf_buffer& buffer)
+{
+    params.format = get_input_format(buffer);
+    params.drm_format = buffer.drm_format;
+    params.width = buffer.width;
+    params.height = buffer.height;
+    params.stride = buffer.stride;
+    frame_writer = std::unique_ptr<FrameWriter> (new FrameWriter(params));
+}
+
+#ifdef HAVE_AUDIO
+/* Start audio capture. The global frame writer must already exist. */
+static std::unique_ptr<AudioReader> start_audio(const FrameWriterParams& params)
+{
+    if (!params.enable_audio)
+    {
+        return nullptr;
+    }
+
+    audioParams.audio_frame_size = frame_writer->get_audio_buffer_size();
+    audioParams.sample_rate = params.sample_rate;
+    auto pr = std::unique_ptr<AudioReader> (AudioReader::create(audioParams));
+    if (pr)
+    {
+        pr->start();
+    }
+
+    return pr;
+}
+#endif
+
+/* State handed to the writer thread if the encoder was already initialized */
+struct writer_state
+{
+#ifdef HAVE_AUDIO
+    std::unique_ptr<AudioReader> audio;
+#endif
+};
+
+static void write_loop(FrameWriterParams params, writer_state state)
 {
     /* Ignore SIGTERM/SIGINT/SIGHUP, main loop is responsible for the exit_main_loop signal */
     sigset_t sigset;
@@ -625,11 +665,6 @@ static void write_loop(FrameWriterParams params)
         sigaddset(&sigset, signo);
     }
     pthread_sigmask(SIG_BLOCK, &sigset, NULL);
-
-#ifdef HAVE_AUDIO
-    std::unique_ptr<AudioReader> pr;
-    bool audio_initialized = false;
-#endif
 
     std::optional<uint64_t> first_frame_ts;
 
@@ -651,27 +686,16 @@ static void write_loop(FrameWriterParams params)
 
         if (!frame_writer)
         {
-            /* This is the first time buffer attributes are available */
-            params.format = get_input_format(buffer);
-            params.drm_format = buffer.drm_format;
-            params.width = buffer.width;
-            params.height = buffer.height;
-            params.stride = buffer.stride;
-            frame_writer = std::unique_ptr<FrameWriter> (new FrameWriter(params));
+            /* The first copy was not deferred (DMA-BUF): initialize here, so
+             * that the main thread can keep capturing in the meantime. */
+            create_frame_writer(params, buffer);
+#ifdef HAVE_AUDIO
+            state.audio = start_audio(params);
+#endif
         }
 
 #ifdef HAVE_AUDIO
-        if (params.enable_audio && !audio_initialized)
-        {
-            audio_initialized = true;
-            audioParams.audio_frame_size = frame_writer->get_audio_buffer_size();
-            audioParams.sample_rate = params.sample_rate;
-            pr = std::unique_ptr<AudioReader> (AudioReader::create(audioParams));
-            if (pr)
-            {
-                pr->start();
-            }
-        }
+        auto& pr = state.audio;
 #endif
 
         bool drop = false;
@@ -733,7 +757,7 @@ static void write_loop(FrameWriterParams params)
     /* Free the AudioReader connection first. This way it'd flush any remaining
      * frames to the FrameWriter */
 #ifdef HAVE_AUDIO
-    pr = nullptr;
+    state.audio = nullptr;
 #endif
     frame_writer = nullptr;
 }
@@ -1447,16 +1471,16 @@ int main(int argc, char *argv[])
 
         if (!spawned_thread)
         {
-            params.format = get_input_format(buffer);
-            params.drm_format = buffer.drm_format;
-            params.width = buffer.width;
-            params.height = buffer.height;
-            params.stride = buffer.stride;
-            frame_writer = std::unique_ptr<FrameWriter> (new FrameWriter(params));
+            writer_state state;
+            if (defer_frame_copy)
+            {
+                create_frame_writer(params, buffer);
+#ifdef HAVE_AUDIO
+                state.audio = start_audio(params);
+#endif
+            }
 
-            writer_thread = std::thread([=] () {
-                write_loop(params);
-            });
+            writer_thread = std::thread(write_loop, params, std::move(state));
 
             spawned_thread = true;
         }
