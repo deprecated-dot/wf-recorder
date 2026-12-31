@@ -26,6 +26,12 @@ bool PulseReader::init()
     std::cerr << "Using PulseAudio device: " << (params.audio_source ?: "default") << std::endl;
     pa = pa_simple_new(NULL, "wf-recorder3", PA_STREAM_RECORD, params.audio_source,
         "wf-recorder3", &sample_spec, &map, &attr, &perr);
+    if (!pa)
+    {
+        std::cerr << "Failed to connect to PulseAudio: " << pa_strerror(perr)
+            << "\nRecording won't have audio" << std::endl;
+        return false;
+    }
 
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -35,13 +41,6 @@ bool PulseReader::init()
     uint64_t latency_audio = pa_simple_get_latency(pa, &error);
     if (latency_audio != (pa_usec_t)-1) {
         monotonic_clock_start -= latency_audio;
-    }
-
-    if (!pa)
-    {
-        std::cerr << "Failed to connect to PulseAudio: " << pa_strerror(perr)
-            << "\nRecording won't have audio" << std::endl;
-        return false;
     }
 
     return true;
