@@ -209,14 +209,22 @@ bool defer_frame_copy = false;
 
 static int backingfile(off_t size)
 {
-    char name[] = "/tmp/wf-recorder-shared-XXXXXX";
-    int fd = mkstemp(name);
+    int fd = -1;
+#ifdef MFD_CLOEXEC
+    fd = memfd_create("wf-recorder-shared", MFD_CLOEXEC);
+#endif
     if (fd < 0) {
-        return -1;
+        /* /tmp may be on a real disk, so this is only a fallback */
+        char name[] = "/tmp/wf-recorder-shared-XXXXXX";
+        fd = mkstemp(name);
+        if (fd < 0) {
+            return -1;
+        }
+        unlink(name);
     }
 
     int ret;
-    while ((ret = ftruncate(fd, size)) == EINTR) {
+    while ((ret = ftruncate(fd, size)) < 0 && errno == EINTR) {
         // No-op
     }
     if (ret < 0) {
@@ -224,7 +232,6 @@ static int backingfile(off_t size)
         return -1;
     }
 
-    unlink(name);
     return fd;
 }
 
@@ -239,7 +246,12 @@ static struct wl_buffer *create_shm_buffer(uint32_t fmt,
         return NULL;
     }
 
-    void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    int flags = MAP_SHARED;
+#ifdef MAP_POPULATE
+    /* Allocate the pages now, not in the compositor during the first copy */
+    flags |= MAP_POPULATE;
+#endif
+    void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, fd, 0);
     if (data == MAP_FAILED) {
         fprintf(stderr, "mmap failed: %m\n");
         close(fd);
@@ -308,6 +320,7 @@ static void frame_handle_buffer(void *, struct zwlr_screencopy_frame_v1 *, uint3
         free_shm_buffer(buffer);
         buffer.wl_buffer =
             create_shm_buffer(format, width, height, stride, &buffer.data);
+        buffer.size = (size_t)stride * height;
     }
 
     if (buffer.wl_buffer == NULL) {
