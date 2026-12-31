@@ -3,6 +3,7 @@
 
 #include "audio.hpp"
 
+#include <atomic>
 #include <pipewire/pipewire.h>
 
 class PipeWireReader : public AudioReader
@@ -27,7 +28,7 @@ public:
     uint8_t *buf = nullptr;
     size_t buf_size = 0;
 
-    uint64_t time_base = 0;
+    std::atomic<uint64_t> time_base{0};
 };
 
 #endif /* end of include guard: PIPEWIRE_HPP */

@@ -1477,6 +1477,14 @@ int main(int argc, char *argv[])
                 create_frame_writer(params, buffer);
 #ifdef HAVE_AUDIO
                 state.audio = start_audio(params);
+                /* Frames older than the audio time base are dropped. On a static
+                 * screen there might not be another one for a long time, so give
+                 * the audio backend a chance to start before the first copy. */
+                for (int i = 0; i < 500 && state.audio &&
+                    !state.audio->get_time_base() && !exit_main_loop; ++i)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
 #endif
             }
 
