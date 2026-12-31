@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <signal.h>
 #include <unistd.h>
+#include <poll.h>
 #include <gbm.h>
 #include <fcntl.h>
 #include <xf86drm.h>
@@ -727,6 +728,7 @@ static void write_loop(FrameWriterParams params, writer_state state)
                         GBM_BO_TRANSFER_READ, &stride, &map_data);
                     if (!data) {
                         std::cerr << "Failed to map bo" << std::endl;
+                        frame_writer_mutex.unlock();
                         break;
                     }
                     do_cont = frame_writer->add_frame((unsigned char*)data,
@@ -752,6 +754,10 @@ static void write_loop(FrameWriterParams params, writer_state state)
 
         buffers.next_encode();
     }
+
+    /* If the writer stopped on its own (error, or end of stream from a filter
+     * like trim), stop capturing as well. */
+    exit_main_loop = true;
 
     std::lock_guard<std::mutex> lock(frame_writer_mutex);
     /* Free the AudioReader connection first. This way it'd flush any remaining
@@ -815,6 +821,52 @@ static void check_has_protos()
 }
 
 wl_display *display = NULL;
+
+/* Like wl_display_dispatch(), but returns regularly so that callers can check
+ * exit_main_loop: wl_display_dispatch() restarts its poll() on EINTR, and with
+ * damage tracking there might be no events for as long as nothing changes. */
+static bool dispatch_wayland()
+{
+    if (wl_display_prepare_read(display) != 0)
+    {
+        return wl_display_dispatch_pending(display) != -1;
+    }
+
+    if (wl_display_flush(display) < 0 && errno != EAGAIN && errno != EPIPE)
+    {
+        wl_display_cancel_read(display);
+        return false;
+    }
+
+    struct pollfd pfd = { wl_display_get_fd(display), POLLIN, 0 };
+    if (poll(&pfd, 1, 100) > 0)
+    {
+        if (wl_display_read_events(display) == -1)
+        {
+            return false;
+        }
+    } else
+    {
+        wl_display_cancel_read(display);
+    }
+
+    return wl_display_dispatch_pending(display) != -1;
+}
+
+/* Dispatch events until done is set or the main loop should exit */
+static void dispatch_until(const bool& done)
+{
+    while (!done && !exit_main_loop)
+    {
+        if (!dispatch_wayland())
+        {
+            std::cerr << "Lost connection to the compositor: "
+                << strerror(wl_display_get_error(display)) << std::endl;
+            exit_main_loop = true;
+        }
+    }
+}
+
 static void sync_wayland()
 {
     wl_display_dispatch(display);
@@ -1442,8 +1494,11 @@ int main(int argc, char *argv[])
     while(!exit_main_loop)
     {
         // wait for a free buffer
-        while(buffers.capture().ready_capture() != true) {
+        while(buffers.capture().ready_capture() != true && !exit_main_loop) {
             std::this_thread::sleep_for(std::chrono::microseconds(500));
+        }
+        if (exit_main_loop) {
+            break;
         }
 
         buffer_copy_done = false;
@@ -1452,15 +1507,7 @@ int main(int argc, char *argv[])
 
         request_next_frame();
 
-        while (!buffer_metadata_done && defer_frame_copy &&
-                !exit_main_loop && wl_display_dispatch(display) != -1) {
-                // Wait for screencopy buffer metadata.
-        }
-
-        while (!buffer_copy_done && !defer_frame_copy &&
-            !exit_main_loop && wl_display_dispatch(display) != -1) {
-            // Wait for screencopy completion.
-        }
+        dispatch_until(defer_frame_copy ? buffer_metadata_done : buffer_copy_done);
 
         if (exit_main_loop) {
             break;
@@ -1498,10 +1545,7 @@ int main(int argc, char *argv[])
             defer_frame_copy = false;
             copy_current_frame();
 
-            while (!buffer_copy_done && !exit_main_loop &&
-                wl_display_dispatch(display) != -1) {
-                // Wait for screencopy completion.
-            }
+            dispatch_until(buffer_copy_done);
 
             if (exit_main_loop) {
                 break;
